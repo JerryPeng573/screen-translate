@@ -1,8 +1,24 @@
 import SwiftUI
 
 /// 仿 Android Circle to Search 的全屏边缘彩色呼吸流光边框
+/// 节能设计：仅在 `isActive == true` 时挂载动画视图，翻译完成后立即卸载以彻底停止 60/120Hz 帧刷新
 struct GlowBorderView: View {
     let isActive: Bool
+
+    var body: some View {
+        ZStack {
+            if isActive {
+                AnimatedGlowRing()
+                    .transition(.opacity)
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.30), value: isActive)
+    }
+}
+
+private struct AnimatedGlowRing: View {
     @State private var rotationAngle: Double = 0
 
     private let gradientColors: [Color] = [
@@ -39,10 +55,6 @@ struct GlowBorderView: View {
                 )
                 .blur(radius: 2)
         }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-        .opacity(isActive ? 1.0 : 0.0)
-        .animation(.easeInOut(duration: 0.35), value: isActive)
         .onAppear {
             withAnimation(.linear(duration: 2.6).repeatForever(autoreverses: false)) {
                 rotationAngle = 360

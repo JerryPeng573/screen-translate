@@ -687,7 +687,8 @@ struct InPlaceOverlayView: View {
                         } else {
                             self.statusMessage = "AI 精翻中 \(update.completedCount)/\(totalCount)..."
                             let now = Date()
-                            if update.completedCount == 1 || now.timeIntervalSince(lastRenderTime) >= 0.11 {
+                            // 首段立刻上屏保证响应感，后续流式预览按 0.28s 节流显著降低瞬时 CPU/内存峰值
+                            if update.completedCount == 1 || now.timeIntervalSince(lastRenderTime) >= 0.28 {
                                 lastRenderTime = now
                                 let snapshotBlocks = update.blocks
                                 let partialImage = await Task.detached(priority: .userInitiated) {
