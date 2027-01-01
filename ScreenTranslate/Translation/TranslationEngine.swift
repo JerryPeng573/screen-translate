@@ -68,7 +68,7 @@ struct HeadlessTranslationPipeline {
         settings: TranslationSettingsSnapshot
     ) async throws -> ScreenTranslationResult {
         let start = Date()
-        let normalized = VisionOCRService.normalizeImage(image)
+        let normalized = VisionOCRService.normalizeImage(image, maxDimension: 2400)
         let rawLines = try await VisionOCRService.recognizeLines(in: normalized)
 
         var blocks = LayoutClusterEngine.buildParagraphs(

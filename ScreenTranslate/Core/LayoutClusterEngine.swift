@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 
-/// 将 Vision 识别出的零散文本行聚合成自然段落，同时过滤状态栏与纯数字计数等噪声
+/// 将 Vision 识别出的零散文本行聚合成自然段落，同时检测对齐方式、过滤噪声并计算四向安全边界
 struct LayoutClusterEngine {
     static func buildParagraphs(
         from rawLines: [OCRLine],
@@ -41,7 +41,7 @@ struct LayoutClusterEngine {
             }
         }
 
-        // 4. 组装段落块
+        // 4. 组装段落块并推断水平对齐方式
         var blocks: [TextParagraphBlock] = groups.compactMap { group in
             guard !group.isEmpty else { return nil }
             let ordered = group.sorted { $0.rect.minY < $1.rect.minY }
@@ -51,37 +51,99 @@ struct LayoutClusterEngine {
 
             guard shouldTranslate(text: mergedText) else { return nil }
 
+            let alignment = inferAlignment(
+                lines: ordered,
+                unionRect: unionRect,
+                averageHeight: avgHeight,
+                canvasWidth: imageSize.width
+            )
+
             return TextParagraphBlock(
                 originalText: mergedText,
                 rect: unionRect,
                 averageLineHeight: avgHeight,
-                lineCount: ordered.count
+                lineCount: ordered.count,
+                alignment: alignment
             )
         }
 
-        // 5. 按从上到下排序并计算每个段落向下可安全扩展的高度（防止中译英变长后遮挡下一段）
+        // 5. 按从上到下排序，计算纵向安全扩展高度 & 左右防碰撞安全边界
         blocks.sort { $0.rect.minY < $1.rect.minY }
 
         for i in blocks.indices {
             let current = blocks[i]
             var nearestNextMinY = imageSize.height - 16.0
+            var leftLimit: CGFloat = 10.0
+            var rightLimit: CGFloat = imageSize.width - 10.0
 
-            for j in (i + 1)..<blocks.count {
-                let candidate = blocks[j]
-                // 仅考虑水平方向有投影重叠的下方段落
-                let horizOverlap = min(current.rect.maxX, candidate.rect.maxX) - max(current.rect.minX, candidate.rect.minX)
-                if horizOverlap > -current.averageLineHeight * 0.5 && candidate.rect.minY > current.rect.maxY - 4 {
-                    nearestNextMinY = min(nearestNextMinY, candidate.rect.minY - 6.0)
-                    break
+            for j in blocks.indices where j != i {
+                let other = blocks[j]
+
+                // 纵向防遮挡：下方且水平投影重叠的最近块
+                if j > i {
+                    let horizOverlap = min(current.rect.maxX, other.rect.maxX) - max(current.rect.minX, other.rect.minX)
+                    if horizOverlap > -current.averageLineHeight * 0.5 && other.rect.minY > current.rect.maxY - 4 {
+                        nearestNextMinY = min(nearestNextMinY, other.rect.minY - 6.0)
+                    }
+                }
+
+                // 横向防碰撞：同一水平带上的左右邻居块（如导航栏按钮、两栏卡片）
+                let vertOverlap = min(current.rect.maxY, other.rect.maxY) - max(current.rect.minY, other.rect.minY)
+                if vertOverlap > min(current.rect.height, other.rect.height) * 0.25 {
+                    if other.rect.maxX <= current.rect.minX + 4 {
+                        leftLimit = max(leftLimit, other.rect.maxX + 6.0)
+                    } else if other.rect.minX >= current.rect.maxX - 4 {
+                        rightLimit = min(rightLimit, other.rect.minX - 6.0)
+                    }
                 }
             }
 
             let safeMaxHeight = max(current.rect.height, nearestNextMinY - current.rect.minY)
-            let idealAllowance = current.rect.height * 1.35 + current.averageLineHeight * 0.6
+            let idealAllowance = current.rect.height * 1.38 + current.averageLineHeight * 0.65
             blocks[i].maxExpandableHeight = min(safeMaxHeight, idealAllowance)
+            blocks[i].leftSafeBound = min(current.rect.minX, leftLimit)
+            blocks[i].rightSafeBound = max(current.rect.maxX, rightLimit)
         }
 
         return blocks
+    }
+
+    // MARK: - 对齐方式识别
+
+    private static func inferAlignment(
+        lines: [OCRLine],
+        unionRect: CGRect,
+        averageHeight: CGFloat,
+        canvasWidth: CGFloat
+    ) -> TextBlockAlignment {
+        // 多行段落：比较各行左边界、中心线、右边界的离散度
+        if lines.count >= 2 {
+            let minXs = lines.map(\.rect.minX)
+            let midXs = lines.map(\.rect.midX)
+            let maxXs = lines.map(\.rect.maxX)
+
+            let leftSpread = (minXs.max() ?? 0) - (minXs.min() ?? 0)
+            let centerSpread = (midXs.max() ?? 0) - (midXs.min() ?? 0)
+            let rightSpread = (maxXs.max() ?? 0) - (maxXs.min() ?? 0)
+
+            if centerSpread <= averageHeight * 0.65 && leftSpread > averageHeight * 0.85 {
+                return .center
+            }
+            if rightSpread <= averageHeight * 0.55 && leftSpread > averageHeight * 1.2 {
+                return .right
+            }
+            return .left
+        }
+
+        // 单行块（居中标题、顶部栏标题、独立按钮标签）
+        let distToCenter = abs(unionRect.midX - canvasWidth * 0.5)
+        let isNarrowEnough = unionRect.width < canvasWidth * 0.72
+        let hasSymmetricMargins = abs(unionRect.minX - (canvasWidth - unionRect.maxX)) < canvasWidth * 0.08
+        if isNarrowEnough && (distToCenter < canvasWidth * 0.05 || hasSymmetricMargins) {
+            return .center
+        }
+
+        return .left
     }
 
     // MARK: - 内部聚类辅助
@@ -125,7 +187,6 @@ struct LayoutClusterEngine {
     }
 
     private static func findMatchingParagraphIndex(for line: OCRLine, in groups: [[OCRLine]]) -> Int? {
-        // 如果该行明显是新列表项（如 "1.", "2.", "•", "📌"），单独成段保持版式清晰
         if startsNewListItem(line.text) {
             return nil
         }
@@ -150,34 +211,29 @@ struct LayoutClusterEngine {
     private static func canMergeVertically(prev: OCRLine, next: OCRLine) -> Bool {
         let minH = min(prev.rect.height, next.rect.height)
         let maxH = max(prev.rect.height, next.rect.height)
-        // 字号差异较大（如标题与正文）不合并
         guard minH / maxH >= 0.72 else { return false }
 
-        // 行距检查
         let verticalGap = next.rect.minY - prev.rect.maxY
         guard verticalGap >= -minH * 0.35 && verticalGap <= maxH * 1.25 else { return false }
 
-        // 水平对齐 / 投影重叠检查（避免将左右两栏卡片错误合并）
         let leftDiff = abs(next.rect.minX - prev.rect.minX)
+        let centerDiff = abs(next.rect.midX - prev.rect.midX)
         let horizOverlap = min(prev.rect.maxX, next.rect.maxX) - max(prev.rect.minX, next.rect.minX)
         let minW = min(prev.rect.width, next.rect.width)
 
         let leftAligned = leftDiff <= maxH * 2.4 && horizOverlap > 0
+        let centerAligned = centerDiff <= maxH * 1.5 && horizOverlap > 0
         let strongOverlap = minW > 0 && (horizOverlap / minW) >= 0.45 && leftDiff <= maxH * 5.0
 
-        return leftAligned || strongOverlap
+        return leftAligned || centerAligned || strongOverlap
     }
 
     private static func startsNewListItem(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { return false }
 
-        // 匹配 "1. ", "2、", "3)", "(1)", "•", "·", "-", "①" 等列表开头
         let pattern = #"^(\d{1,2}[\.\、\)\:]|\(\d{1,2}\)|[•·▪▫▸►\-—]|[①-⑩])\s*"#
-        if trimmed.range(of: pattern, options: .regularExpression) != nil {
-            return true
-        }
-        return false
+        return trimmed.range(of: pattern, options: .regularExpression) != nil
     }
 
     private static func joinLinesIntelligently(_ lines: [String]) -> String {
@@ -197,7 +253,6 @@ struct LayoutClusterEngine {
               let firstScalar = second.unicodeScalars.first else {
             return false
         }
-        // 如果拼接处都是 CJK 汉字/假名，则无需插入空格；拉丁字母/数字之间插空格
         if isCJK(lastScalar) && isCJK(firstScalar) {
             return false
         }
@@ -220,12 +275,10 @@ struct LayoutClusterEngine {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        // 过滤纯数字、时间、点赞数、纯符号（例如 "18:04", "35", "1.2w", "$50" 等独立小徽标）
         let letters = trimmed.unicodeScalars.filter { CharacterSet.letters.contains($0) }
         if letters.isEmpty {
             return false
         }
-        // 单个拉丁字母噪声（如被误识的图标 "X"、"O"）忽略；单个汉字（如"赞"、"评"）保留仅当有意义
         if trimmed.count == 1, let scalar = trimmed.unicodeScalars.first, scalar.isASCII {
             return false
         }

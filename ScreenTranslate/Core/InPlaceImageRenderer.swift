@@ -2,9 +2,10 @@ import Foundation
 import CoreGraphics
 import UIKit
 
-/// 原位翻译图片重绘引擎：
-/// 1. 在原文位置以采样的背景色（或复杂图半透明胶囊）抹除原文
-/// 2. 通过二分法寻找最合适字号，在允许的扩展高度内自动折行渲染译文
+/// 原位翻译图片重绘引擎（第二梯队增强版）：
+/// 1. 纯色/渐变背景自动无缝擦除（支持垂直 CGGradient 过渡），复杂照片背景采用柔和半透明胶囊
+/// 2. 尊重原图对齐方式（左/中/右）与左右相邻块防碰撞，且自动避让行首图标/Emoji/头像
+/// 3. 保留满足 WCAG 对比度的原始文字颜色，二分法动态适配字号并自动折行
 struct InPlaceImageRenderer {
     static func render(
         baseImage: UIImage,
@@ -20,7 +21,7 @@ struct InPlaceImageRenderer {
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
 
         return renderer.image { ctx in
-            // 1. 先绘制原始截图作为底层
+            // 1. 以全分辨率原图作为底层
             baseImage.draw(in: CGRect(origin: .zero, size: size))
 
             let cgContext = ctx.cgContext
@@ -30,7 +31,7 @@ struct InPlaceImageRenderer {
                       !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     continue
                 }
-                // 如果译文与原文完全相同，保留原图清晰渲染，避免无谓遮盖
+                // 译文与原文一致时保留原图锐利渲染
                 if translated == block.originalText {
                     continue
                 }
@@ -55,21 +56,48 @@ struct InPlaceImageRenderer {
         let horizPad: CGFloat = max(4, block.averageLineHeight * 0.14)
         let vertPad: CGFloat = max(3, block.averageLineHeight * 0.10)
 
-        // 给译文稍微宽一点的可用宽度（不超过画布左右边距），提升中译英排版舒适度
-        let safeMinX = max(8, block.rect.minX - horizPad)
-        let safeMaxX = min(canvasSize.width - 8, block.rect.maxX + horizPad * 2.2)
+        // 按对齐方式与左侧图标避让策略计算水平覆盖区域，绝不覆盖相邻按钮/图标/头像
+        let minAllowedX = max(8, block.leftSafeBound)
+        let maxAllowedX = min(canvasSize.width - 8, block.rightSafeBound)
+
+        let safeMinX: CGFloat
+        let safeMaxX: CGFloat
+
+        switch block.alignment {
+        case .center:
+            let symExpand = horizPad * 2.0
+            let leftSpace = max(0, block.rect.minX - minAllowedX)
+            let rightSpace = max(0, maxAllowedX - block.rect.maxX)
+            let actualExpand = min(symExpand, min(leftSpace, rightSpace))
+            safeMinX = block.rect.minX - actualExpand
+            safeMaxX = block.rect.maxX + actualExpand
+
+        case .right:
+            safeMinX = max(minAllowedX, block.rect.minX - horizPad * 2.2)
+            safeMaxX = min(maxAllowedX, block.rect.maxX + horizPad)
+
+        case .left:
+            // 左侧检测到 Emoji/图标/头像时收窄左扩边距，防止盖住 📌 或用户头像
+            let leftPad = block.hasLeadingGraphic ? min(2.0, horizPad * 0.35) : horizPad
+            safeMinX = max(minAllowedX, block.rect.minX - leftPad)
+            safeMaxX = min(maxAllowedX, block.rect.maxX + horizPad * 2.2)
+        }
+
         let drawWidth = max(24, safeMaxX - safeMinX)
+        let innerHorizontalInset = block.hasLeadingGraphic ? max(2, horizPad * 0.35) : (horizPad * 0.6)
+        let textDrawWidth = max(18, drawWidth - innerHorizontalInset * 2.0)
 
         // 二分法寻找最佳字号
         let layout = fitText(
             translatedText,
-            width: drawWidth - horizPad * 1.2,
+            width: textDrawWidth,
             maxHeight: max(block.rect.height, block.maxExpandableHeight),
             estimatedOriginalLineHeight: block.averageLineHeight,
-            textColor: style.foregroundColor
+            textColor: style.foregroundColor,
+            alignment: block.alignment
         )
 
-        // 覆盖底板至少盖住原始文字区域，并在译文更长时平滑向下延展
+        // 覆盖底板至少盖住原始文字区域，译文更长时平滑向下延展
         let coverHeight = max(block.rect.height + vertPad * 2, layout.measuredHeight + vertPad * 2)
         let coverMinY = max(0, block.rect.minY - vertPad)
         let clampedCoverHeight = min(coverHeight, canvasSize.height - coverMinY)
@@ -81,13 +109,12 @@ struct InPlaceImageRenderer {
             height: clampedCoverHeight
         )
 
-        // 1. 绘制原位擦除底板
+        // 1. 绘制原位擦除底板（复杂照片 -> 半透明胶囊；平滑渐变 -> CGGradient 线性渐变；纯色 -> 中位数填平）
         context.saveGState()
         let cornerRadius = min(10, max(4, block.averageLineHeight * 0.22))
         let pillPath = UIBezierPath(roundedRect: coverRect, cornerRadius: cornerRadius)
 
         if style.isComplexBackground {
-            // 复杂照片背景上使用微透明底板 + 细微描边，保证可读性
             let plateColor = style.isDarkBackground
                 ? UIColor(white: 0.08, alpha: 0.84)
                 : UIColor(white: 0.98, alpha: 0.88)
@@ -100,8 +127,25 @@ struct InPlaceImageRenderer {
             borderColor.setStroke()
             pillPath.lineWidth = 1.0
             pillPath.stroke()
+        } else if style.hasVerticalGradient {
+            pillPath.addClip()
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let colors = [
+                style.topBackground.uiColor.cgColor,
+                style.bottomBackground.uiColor.cgColor
+            ] as CFArray
+            if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0.0, 1.0]) {
+                context.drawLinearGradient(
+                    gradient,
+                    start: CGPoint(x: coverRect.midX, y: coverRect.minY),
+                    end: CGPoint(x: coverRect.midX, y: coverRect.maxY),
+                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                )
+            } else {
+                style.backgroundColor.setFill()
+                pillPath.fill()
+            }
         } else {
-            // 纯色/柔和渐变 UI 背景直接用采样中位数背景色无缝填平
             style.backgroundColor.setFill()
             pillPath.fill()
         }
@@ -110,9 +154,9 @@ struct InPlaceImageRenderer {
         // 2. 在底板内垂直居中绘制译文
         let verticalOffset = max(0, (coverRect.height - layout.measuredHeight) * 0.5)
         let textRect = CGRect(
-            x: coverRect.minX + horizPad * 0.6,
+            x: coverRect.minX + innerHorizontalInset,
             y: coverRect.minY + verticalOffset,
-            width: drawWidth - horizPad * 1.2,
+            width: textDrawWidth,
             height: layout.measuredHeight + 4
         )
 
@@ -133,18 +177,19 @@ struct InPlaceImageRenderer {
         width: CGFloat,
         maxHeight: CGFloat,
         estimatedOriginalLineHeight: CGFloat,
-        textColor: UIColor
+        textColor: UIColor,
+        alignment: TextBlockAlignment
     ) -> FittedTextLayout {
-        let maxFontSize = max(13, min(72, estimatedOriginalLineHeight * 0.80))
+        let maxFontSize = max(13, min(78, estimatedOriginalLineHeight * 0.80))
         let minFontSize = max(11, min(maxFontSize, estimatedOriginalLineHeight * 0.44))
 
         func buildAttributed(fontSize: CGFloat) -> (NSAttributedString, CGFloat) {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byWordWrapping
             paragraph.lineSpacing = max(1.5, fontSize * 0.14)
-            paragraph.alignment = .left
+            paragraph.alignment = alignment.nsTextAlignment
 
-            let weight: UIFont.Weight = estimatedOriginalLineHeight >= 46 ? .semibold : .regular
+            let weight: UIFont.Weight = estimatedOriginalLineHeight >= 52 ? .semibold : .regular
             let font = UIFont.systemFont(ofSize: fontSize, weight: weight)
 
             let attrs: [NSAttributedString.Key: Any] = [
@@ -161,13 +206,11 @@ struct InPlaceImageRenderer {
             return (attrStr, ceil(bounds.height))
         }
 
-        // 先尝试最大字号（原文字号），放得下就直接用，视觉最一致
         let (maxAttr, maxH) = buildAttributed(fontSize: maxFontSize)
         if maxH <= maxHeight {
             return FittedTextLayout(attributedString: maxAttr, measuredHeight: maxH)
         }
 
-        // 二分查找最合适字号
         var low = minFontSize
         var high = maxFontSize
         var best = buildAttributed(fontSize: minFontSize)
